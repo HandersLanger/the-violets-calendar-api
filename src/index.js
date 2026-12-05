@@ -16,8 +16,9 @@ async function access(env){
  const data=await res.json();if(!data.access_token)throw Error('oauth');
  cached={token:data.access_token,exp:Date.now()+Number(data.expires_in||3600)*1000};return cached.token;
 }
-const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'};
+const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Access-Control-Allow-Origin':'https://handerslanger.github.io','Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Authorization, Content-Type','Access-Control-Max-Age':'86400'};
 export default {async fetch(request,env){
+ if(request.method==='OPTIONS')return new Response(null,{status:204,headers});
  const url=new URL(request.url);
  if(request.method==='GET'&&(url.pathname==='/'||url.pathname==='/health'))return Response.json({service:'the-violets-calendar-api',status:'setup',calendarReady:false},{headers});
  if(request.method==='POST'&&url.pathname==='/verify'){
