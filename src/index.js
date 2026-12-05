@@ -1,0 +1,1 @@
+export default {async fetch(request){const url=new URL(request.url);if(request.method==='GET'&&(url.pathname==='/'||url.pathname==='/health'))return Response.json({service:'the-violets-calendar-api',status:'setup',calendarReady:false},{headers:{'Cache-Control':'no-store'}});return new Response('Calendar service not configured',{status:503,headers:{'Cache-Control':'no-store'}})}};
