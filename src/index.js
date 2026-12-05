@@ -1,3 +1,4 @@
+import {defaults,selectEvents,calendarICS} from './calendar-feed.js';
 const project='the-violets-backstage';
 const enc=new TextEncoder();
 const b64=b=>btoa(String.fromCharCode(...new Uint8Array(b))).replace(/\+/g,'-').replace(/\//g,'_').replace(/=+$/,'');
@@ -17,9 +18,41 @@ async function access(env){
  cached={token:data.access_token,exp:Date.now()+Number(data.expires_in||3600)*1000};return cached.token;
 }
 const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Access-Control-Allow-Origin':'https://handerslanger.github.io','Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Authorization, Content-Type','Access-Control-Max-Age':'86400'};
+
+const dbBase='https://firestore.googleapis.com/v1/projects/'+project+'/databases/(default)/documents/';
+const json=(data,status=200)=>Response.json(data,{status,headers});
+const decode=v=>v?.stringValue??v?.booleanValue??v?.integerValue??v?.doubleValue??(v?.arrayValue?(v.arrayValue.values||[]).map(decode):v?.mapValue?Object.fromEntries(Object.entries(v.mapValue.fields||{}).map(([k,x])=>[k,decode(x)])):null);
+const unpack=d=>({...Object.fromEntries(Object.entries(d.fields||{}).map(([k,v])=>[k,decode(v)])),id:d.name.split('/').pop()});
+const encode=v=>typeof v==='boolean'?{booleanValue:v}:typeof v==='string'?{stringValue:v}:{mapValue:{fields:Object.fromEntries(Object.entries(v).map(([k,x])=>[k,encode(x)]))}};
+async function dbGet(path,token){const r=await fetch(dbBase+path,{headers:{Authorization:'Bearer '+token}});if(r.status===404)return null;if(!r.ok)throw Error('Firestore read');return unpack(await r.json())}
+async function dbList(name,token){let page='',out=[];do{const r=await fetch(dbBase+name+'?pageSize=300'+(page?'&pageToken='+encodeURIComponent(page):''),{headers:{Authorization:'Bearer '+token}});if(!r.ok)throw Error('Firestore list');const j=await r.json();out.push(...(j.documents||[]).map(unpack));page=j.nextPageToken}while(page);return out}
+async function linkToken(env,uid,seed){const sa=JSON.parse(env.FIREBASE_SERVICE_ACCOUNT);const key=await crypto.subtle.importKey('raw',enc.encode(sa.private_key),{name:'HMAC',hash:'SHA-256'},false,['sign']);return b64(await crypto.subtle.sign('HMAC',key,enc.encode(uid+':'+seed)))}
+async function calendarRoute(request,env,url){
+ try{
+ const feed=url.pathname.match(/^\/feed\/([A-Za-z0-9_-]{1,128})\.([A-Za-z0-9_-]{43})\.ics$/);
+ if(feed&&request.method==='GET'){
+ const [,uid,provided]=feed,token=await access(env);const prefs=await dbGet('calendarSubscriptions/'+uid,token);
+ if(!prefs?.active||!prefs.seed)return new Response('Not found',{status:404,headers});
+ const expected=await linkToken(env,uid,prefs.seed);let diff=0;for(let i=0;i<43;i++)diff|=expected.charCodeAt(i)^provided.charCodeAt(i);if(diff)return new Response('Not found',{status:404,headers});
+ const member=await dbGet('users/'+uid,token);if(!member?.active||member.role==='guest')return new Response('Not found',{status:404,headers});
+ const [members,events,attendance,jams]=await Promise.all(['users','calendar','attendance','jamSessions'].map(n=>dbList(n,token)));
+ return new Response(calendarICS(selectEvents({uid,members,events,attendance,jams,filters:prefs.filters})),{headers:{...headers,'Content-Type':'text/calendar; charset=utf-8','Referrer-Policy':'no-referrer'}});
+ }
+ if(url.pathname!=='/subscription'||!['GET','POST'].includes(request.method))return json({error:'Not found'},404);
+ const auth=request.headers.get('Authorization')||'';if(!auth.startsWith('Bearer '))return json({error:'Unauthorized'},401);
+ const lookup=await fetch('https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=AIzaSyCyHqmIhZc6sGNsj1dxPxyCd-SCQ5Dlb_0',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({idToken:auth.slice(7)})});
+ if(!lookup.ok)return json({error:'Unauthorized'},401);const uid=(await lookup.json()).users?.[0]?.localId;if(!uid)return json({error:'Unauthorized'},401);
+ const token=await access(env),member=await dbGet('users/'+encodeURIComponent(uid),token);if(!member?.active||member.role==='guest')return json({error:'Forbidden'},403);
+ const path='calendarSubscriptions/'+encodeURIComponent(uid);let p=await dbGet(path,token)||{active:false,filters:{...defaults},seed:''};
+ if(request.method==='POST'){const body=await request.json();if(typeof body.active!=='boolean'||!body.filters||Object.keys(defaults).some(k=>typeof body.filters[k]!=='boolean'))return json({error:'Invalid settings'},400);p={active:body.active,filters:Object.fromEntries(Object.keys(defaults).map(k=>[k,body.filters[k]])),seed:body.rotate===true||!p.seed?b64(crypto.getRandomValues(new Uint8Array(32))):p.seed};const r=await fetch(dbBase+path,{method:'PATCH',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({fields:Object.fromEntries(Object.entries(p).map(([k,v])=>[k,encode(v)]))})});if(!r.ok)throw Error('Firestore write')}
+ return json({active:p.active,filters:p.filters,link:p.active&&p.seed?url.origin+'/feed/'+uid+'.'+await linkToken(env,uid,p.seed)+'.ics':null});
+ }catch{return json({error:'Calendar service unavailable'},503)}
+}
+
 export default {async fetch(request,env){
  if(request.method==='OPTIONS')return new Response(null,{status:204,headers});
  const url=new URL(request.url);
+ if(url.pathname==='/subscription'||url.pathname.startsWith('/feed/'))return calendarRoute(request,env,url);
  if(request.method==='GET'&&(url.pathname==='/'||url.pathname==='/health'))return Response.json({service:'the-violets-calendar-api',status:'setup',calendarReady:false},{headers});
  if(request.method==='POST'&&url.pathname==='/verify'){
  try{
