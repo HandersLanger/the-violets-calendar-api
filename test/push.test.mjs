@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 const source=await fs.readFile(new URL('../src/push.js',import.meta.url),'utf8');
-const {evaluate,groupNotifications,filters}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+const {evaluate,groupNotifications,filters,makeChatCron}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
 const now=Date.parse('2026-12-22T13:00:00Z'),members=['a','b','c','d'].map(id=>({id,active:true,role:'member'})).concat({id:'guest',active:true,role:'guest'});
 const data={now,members,events:[],attendance:[],availability:[],proposalVotes:[],jams:[],tasks:[],chat:[],topics:[],replies:[],previous:{at:now-600000,view:{}}};
 test('chat only to other active band members; no historical push on initial scan',()=>{const chat=[{id:'m',uid:'a',createdAt:new Date(now-1000).toISOString()}];const r=evaluate({...data,chat});assert.deepEqual(r.signals.map(x=>x.uid),['b','c','d']);assert.equal(evaluate({...data,chat,previous:null}).signals.length,0)});
@@ -11,3 +11,5 @@ test('confirmed rehearsal and already replied not reminded',()=>{const e={id:'e'
 test('settings, master and seen gate sends',()=>{const signals=[{key:'one',type:'chat',uid:'b',notice:{title:'X',area:'talk',body:'Y'}}],devices=[{uid:'b',active:true,token:'token'}];assert.equal(groupNotifications(signals,{b:{enabled:false,filters}},devices,{},now).length,0);assert.equal(groupNotifications(signals,{b:{enabled:true,filters:{...filters,chat:false}}},devices,{},now).length,0);assert.equal(groupNotifications(signals,{b:{enabled:true,filters}},devices,{one:now},now).length,0);assert.equal(groupNotifications(signals,{b:{enabled:true,filters}},devices,{},now).length,1)});
 
 test('Backstage Talk messages are grouped into a generic notification per recipient',()=>{const chat=[{id:'m1',uid:'a',createdAt:new Date(now-1000).toISOString()},{id:'m2',uid:'c',createdAt:new Date(now-800).toISOString()}];const signals=evaluate({...data,chat}).signals;const prefs={b:{enabled:true,filters}};const devices=[{uid:'b',active:true,token:'token'}];const batches=groupNotifications(signals,prefs,devices,{},now);assert.equal(batches.length,1);assert.equal(batches[0].signals.length,2);assert.equal(batches[0].notice.title,'Backstage Talk');assert.equal(batches[0].notice.body,'Da hat jemand was zu sagen.');assert.equal(batches[0].notice.tag,'violets-chat')});
+
+test('chat scheduler establishes a baseline without sending old messages',async()=>{let writes=[],queries=0;const run=makeChatCron({project:'test',access:async()=>'',dbGet:async()=>null,patch:async(...a)=>writes.push(a),readQuery:async()=>{queries++;return []}});await run({});assert.equal(queries,0);assert.equal(writes[0][0],'pushInternal/chat')});
