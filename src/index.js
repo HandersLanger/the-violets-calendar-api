@@ -1,3 +1,4 @@
+import {pushApi,makeCron} from './push.js';
 import {defaults,selectEvents,calendarICS} from './calendar-feed.js';
 const project='the-violets-backstage';
 const enc=new TextEncoder();
@@ -8,7 +9,7 @@ async function access(env){
  const sa=JSON.parse(env.FIREBASE_SERVICE_ACCOUNT);
  if(sa.project_id!==project||!sa.client_email||!sa.private_key)throw Error('configuration');
  const now=Math.floor(Date.now()/1000);
- const unsigned=b64(enc.encode(JSON.stringify({alg:'RS256',typ:'JWT'})))+'.'+b64(enc.encode(JSON.stringify({iss:sa.client_email,scope:'https://www.googleapis.com/auth/datastore',aud:'https://oauth2.googleapis.com/token',iat:now,exp:now+3600})));
+ const unsigned=b64(enc.encode(JSON.stringify({alg:'RS256',typ:'JWT'})))+'.'+b64(enc.encode(JSON.stringify({iss:sa.client_email,scope:'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/firebase.messaging',aud:'https://oauth2.googleapis.com/token',iat:now,exp:now+3600})));
  const pem=sa.private_key.replace(/-----BEGIN PRIVATE KEY-----|-----END PRIVATE KEY-----|\s/g,'');
  const key=await crypto.subtle.importKey('pkcs8',Uint8Array.from(atob(pem),c=>c.charCodeAt(0)),{name:'RSASSA-PKCS1-v1_5',hash:'SHA-256'},false,['sign']);
  const assertion=unsigned+'.'+b64(await crypto.subtle.sign('RSASSA-PKCS1-v1_5',key,enc.encode(unsigned)));
@@ -17,15 +18,19 @@ async function access(env){
  const data=await res.json();if(!data.access_token)throw Error('oauth');
  cached={token:data.access_token,exp:Date.now()+Number(data.expires_in||3600)*1000};return cached.token;
 }
-const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Access-Control-Allow-Origin':'https://handerslanger.github.io','Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Authorization, Content-Type','Access-Control-Max-Age':'86400'};
+const headers={'Cache-Control':'no-store','X-Content-Type-Options':'nosniff','Access-Control-Allow-Origin':'https://handerslanger.github.io','Access-Control-Allow-Methods':'GET, POST, OPTIONS','Access-Control-Allow-Headers':'Authorization, Content-Type, X-Push-Device','Access-Control-Max-Age':'86400'};
 
 const dbBase='https://firestore.googleapis.com/v1/projects/'+project+'/databases/(default)/documents/';
 const json=(data,status=200)=>Response.json(data,{status,headers});
-const decode=v=>v?.stringValue??v?.booleanValue??v?.integerValue??v?.doubleValue??(v?.arrayValue?(v.arrayValue.values||[]).map(decode):v?.mapValue?Object.fromEntries(Object.entries(v.mapValue.fields||{}).map(([k,x])=>[k,decode(x)])):null);
+const decode=v=>v?.timestampValue??v?.stringValue??v?.booleanValue??v?.integerValue??v?.doubleValue??(v?.arrayValue?(v.arrayValue.values||[]).map(decode):v?.mapValue?Object.fromEntries(Object.entries(v.mapValue.fields||{}).map(([k,x])=>[k,decode(x)])):null);
 const unpack=d=>({...Object.fromEntries(Object.entries(d.fields||{}).map(([k,v])=>[k,decode(v)])),id:d.name.split('/').pop()});
 const encode=v=>typeof v==='boolean'?{booleanValue:v}:typeof v==='string'?{stringValue:v}:{mapValue:{fields:Object.fromEntries(Object.entries(v).map(([k,x])=>[k,encode(x)]))}};
 async function dbGet(path,token){const r=await fetch(dbBase+path,{headers:{Authorization:'Bearer '+token}});if(r.status===404)return null;if(!r.ok)throw Error('Firestore read');return unpack(await r.json())}
 async function dbList(name,token){let page='',out=[];do{const r=await fetch(dbBase+name+'?pageSize=300'+(page?'&pageToken='+encodeURIComponent(page):''),{headers:{Authorization:'Bearer '+token}});if(!r.ok)throw Error('Firestore list');const j=await r.json();out.push(...(j.documents||[]).map(unpack));page=j.nextPageToken}while(page);return out}
+async function patch(path,data,token){const r=await fetch(dbBase+path,{method:'PATCH',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({fields:Object.fromEntries(Object.entries(data).map(([k,v])=>[k,encode(v)]))})});if(!r.ok)throw Error('Firestore write '+r.status)}
+async function authenticate(request){const auth=request.headers.get('Authorization')||'';if(!auth.startsWith('Bearer '))return null;const res=await fetch('https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=AIzaSyCyHqmIhZc6sGNsj1dxPxyCd-SCQ5Dlb_0',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({idToken:auth.slice(7)})});return res.ok?(await res.json()).users?.[0]?.localId||null:null}
+async function readQuery(name,field,op,value,limit,token){const q={from:[{collectionId:name}],limit};if(field)q.where={fieldFilter:{field:{fieldPath:field},op,value:typeof value==='object'?value:encode(value)}};const r=await fetch(dbBase.slice(0,-1)+':runQuery',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({structuredQuery:q})});if(!r.ok)throw Error('Push query '+name+' '+r.status);return (await r.json()).filter(x=>x.document).map(x=>unpack(x.document))}
+const handlePush=pushApi({project,access,dbGet,patch,json,authenticate}),runPush=makeCron({project,access,dbGet,patch,readQuery});
 async function linkToken(env,uid,seed){const sa=JSON.parse(env.FIREBASE_SERVICE_ACCOUNT);const key=await crypto.subtle.importKey('raw',enc.encode(sa.private_key),{name:'HMAC',hash:'SHA-256'},false,['sign']);return b64(await crypto.subtle.sign('HMAC',key,enc.encode(uid+':'+seed)))}
 async function calendarRoute(request,env,url){
  let stage='route';
@@ -50,9 +55,10 @@ async function calendarRoute(request,env,url){
  }catch{console.error('Calendar subscription failure',stage);return json({error:'Calendar service unavailable',stage},503)}
 }
 
-export default {async fetch(request,env){
+export default {async scheduled(event,env,ctx){ctx.waitUntil(runPush(env))},async fetch(request,env){
  if(request.method==='OPTIONS')return new Response(null,{status:204,headers});
  const url=new URL(request.url);
+ if(url.pathname==='/push'&&['GET','POST'].includes(request.method))return handlePush(request,env);
  if(url.pathname==='/subscription'||url.pathname.startsWith('/feed/'))return calendarRoute(request,env,url);
  if(request.method==='GET'&&(url.pathname==='/'||url.pathname==='/health'))return Response.json({service:'the-violets-calendar-api',status:'setup',calendarReady:false},{headers});
  if(request.method==='POST'&&url.pathname==='/verify'){
@@ -72,3 +78,4 @@ export default {async fetch(request,env){
  }
  return new Response('Calendar service not configured',{status:503,headers});
 }};
+
