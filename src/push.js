@@ -1,5 +1,5 @@
 // Server-only FCM and preference handling. No private keys in browser code.
-export const filters=Object.freeze({rehearsal:true,pending:true,confirmed:true,rehearsalReminder:true,calendarChange:true,calendarNew:true,chat:true,topic:true,reply:true,taskNew:true,taskAssigned:true,taskDue:true,taskDone:false});
+export const filters=Object.freeze({rehearsal:true,pending:true,confirmed:true,rehearsalReminder:true,calendarChange:true,calendarNew:true,chat:true,topic:true,reply:true,taskNew:true,taskAssigned:true,taskDue:true,taskDone:false,beerDuty:true,wineDuty:true});
 const base='https://handerslanger.github.io/the-violets-backstage/';
 const cleanFilters=x=>Object.fromEntries(Object.entries(filters).map(([k,v])=>[k,typeof x?.[k]==='boolean'?x[k]:v]));
 const HOUR=3600000,DAY=24*HOUR;
@@ -26,7 +26,7 @@ export function pushApi({project,access,dbGet,patch,json,authenticate}){
    const prefPath='pushPreferences/'+uid,devicePath='pushDevices/'+id;
    let pref=await dbGet(prefPath,token),device=await dbGet(devicePath,token);
    if(request.method==='POST'){
-    const b=await request.json();if(b.action==='settings'){if(typeof b.enabled!=='boolean'||Object.keys(filters).some(k=>typeof b.filters?.[k]!=='boolean'))return json({error:'Ungültige Einstellungen'},400);await patch(prefPath,{enabled:b.enabled,filters:cleanFilters(b.filters)},token);pref={enabled:b.enabled,filters:b.filters}}
+    const b=await request.json();if(b.action==='settings'){if(typeof b.enabled!=='boolean'||!b.filters||typeof b.filters!=='object'||Array.isArray(b.filters)||Object.entries(b.filters).some(([k,v])=>!(k in filters)||typeof v!=='boolean'))return json({error:'Ungültige Einstellungen'},400);const merged=cleanFilters({...pref?.filters,...b.filters});await patch(prefPath,{enabled:b.enabled,filters:merged},token);pref={enabled:b.enabled,filters:merged}}
     else if(b.action==='device'){if(b.token!==null&&(typeof b.token!=='string'||b.token.length<20||b.token.length>4096))return json({error:'Ungültiger Gerätetoken'},400);if(b.token===null&&device?.uid!==uid)return json({error:'Fremdes Gerät'},403);if(b.token!==null&&device&&device.uid!==uid)return json({error:'Gerät ist einem anderen Benutzer zugeordnet. Bitte vorher abmelden.'},409);await patch(devicePath,{uid,token:b.token||'',active:!!b.token},token);device={uid,token:b.token,active:!!b.token}}
     else if(b.action==='test'){if(!pref?.enabled||device?.uid!==uid||!device.active||!device.token)return json({error:'Dieses Gerät ist nicht aktiviert'},400);if(Date.now()-Number(device.testAt||0)<60000)return json({error:'Bitte eine Minute warten'},429);await patch(devicePath,{uid,token:device.token,active:true,testAt:String(Date.now())},token);const sent=await sendFCM(project,token,device.token,{...content('THE VIOLETS BACKSTAGE','Push-Test erfolgreich übergeben. 🤘','home'),tag:'violets-test'});if(!sent){await patch(devicePath,{uid,token:'',active:false},token);return json({error:'Gerätetoken abgelaufen. Bitte erneut aktivieren.'},409)}}
     else return json({error:'Ungültige Aktion'},400);
@@ -68,9 +68,36 @@ export function evaluate({now,members,events,attendance,availability,proposalVot
  for(const n of replies)if(stamp(n.createdAt)>since)all('reply',n.id,content('Neue Antwort','Es gibt einen neuen Kommentar im Blackboard.','board'),n.uid);
  return {signals,view:next};
 }
+
+// Only the person on duty receives a reminder or emergency alert. Existing roles mirror the app.
+const BEER_PEOPLE={'HJ6chfXkfAZLqfzeLo4sqWorYgb2':'hannes','AbyjNT8YSLOgGFU1E8ELFtHes6F2':'stefan','Dk74SJO7sScf6aUIj5ETHsD5EXj2':'stefan'};
+export function beverageSignals({now,members,events,attendance,beer,wine}){
+ const active=members.filter(memberOk),ids=active.map(m=>m.id),signals=[];
+ const rehearsals=events.filter(e=>e.type==='rehearsal'&&eventTime(e)>now&&ids.length===4&&ids.every(uid=>attendance.some(a=>a.eventId===e.id&&a.uid===uid&&a.status==='yes'))).sort((a,b)=>eventTime(a)-eventTime(b));
+ const next=rehearsals[0],start=next?eventTime(next):NaN;
+ for(const [type,state,people,title,area] of [
+  ['beerDuty',beer,m=>BEER_PEOPLE[m.id],'🍺 BIERNOT!','beer'],
+  ['wineDuty',wine,m=>m.name==='Jessy'?'jessy':m.name==='Morske'?'morske':'','🍷 WEINNOT!','wine']
+ ]){
+  if(!state?.current)continue;
+  const recipients=active.filter(m=>people(m)===state.current);
+  const emit=(id,notice)=>recipients.forEach(m=>signals.push({key:key(type,id,m.id),type,uid:m.id,notice}));
+  const request=stamp(state.requestedAt);
+  if(state.emergency===true&&request)emit(key('emergency',request,state.current),content(title,'Die Getränkeversorgung ist noch offen! Du bist dran. 🤘',area));
+  if(!next||!Number.isFinite(start))continue;
+  const till=start-now,completed=stamp(state.lastCompletedAt);
+  // A completion in the 24-hour reminder window means the supply for this rehearsal is already confirmed.
+  if(completed>=start-DAY&&completed<=now)continue;
+  const date=next.date+' · '+(next.start||'');
+  if(till<=DAY&&till>2*HOUR)emit(key('reminder',next.id,state.current),content(area==='beer'?'🍺 BIERDIENST':'🍷 WEINDIENST','Morgen bzw. bald ist Probe! Du bist für die Getränkeversorgung dran. '+date,area));
+  if(state.emergency===true&&till<=2*HOUR&&till>0)emit(key('urgent',next.id,state.current),content(title,'Gleich ist Probe und die Getränkeversorgung ist noch offen! '+date,area));
+ }
+ return signals;
+}
+
 export function groupNotifications(signals,prefs,devices,seen,now){
  const pending=new Map();for(const s of signals){if(seen[s.key])continue;if(!prefs[s.uid]?.enabled||cleanFilters(prefs[s.uid].filters)[s.type]!==true)continue;const k=key(s.uid,s.type);if(!pending.has(k))pending.set(k,[]);pending.get(k).push(s)}
- const batches=[];for(const [k,list] of pending){const s=list[0],targets=devices.filter(d=>d.uid===s.uid&&d.active&&d.token);if(!targets.length)continue;batches.push({k,signals:list,devices:targets,notice:{...s.notice,body:s.type==='chat'?'Da hat jemand was zu sagen.':list.length>1?list.length+' neue Hinweise in Backstage.':s.notice.body,tag:'violets-'+s.type}})}return batches;
+ const batches=[];for(const [k,list] of pending){const initial=list[0],isDuty=initial.type==='beerDuty'||initial.type==='wineDuty',s=isDuty?(list.find(x=>x.key.startsWith(initial.type+'|urgent|'))||list.find(x=>x.key.startsWith(initial.type+'|emergency|'))||initial):initial,targets=devices.filter(d=>d.uid===s.uid&&d.active&&d.token);if(!targets.length)continue;batches.push({k,signals:list,devices:targets,notice:{...s.notice,body:s.type==='chat'?'Da hat jemand was zu sagen.':isDuty?s.notice.body:list.length>1?list.length+' neue Hinweise in Backstage.':s.notice.body,tag:'violets-'+s.type}})}return batches;
 }
 export function makeCron({project,access,dbGet,patch,readQuery}){
  return async function(env){
@@ -92,6 +119,8 @@ export function makeCron({project,access,dbGet,patch,readQuery}){
   if(responsePages.some(x=>x.length>=100)){console.error('Push attendance query exceeded safe bound');return}
   const attendance=responsePages.flat();
   const {signals,view}=evaluate({now,members,events,attendance,availability,proposalVotes,jams,tasks,chat:[],topics,replies,previous});
+  const [beer,wine]=await Promise.all([dbGet('beerDuty/status',token),dbGet('wineDuty/status',token)]);
+  signals.push(...beverageSignals({now,members,events,attendance,beer,wine}));
   const seen=Object.fromEntries(Object.entries(previous?.seen||{}).filter(([,at])=>now-at<8*DAY));
   // Mark disabled/non-deliverable signals seen so enabling settings never floods old events.
   const prefsBy=Object.fromEntries(prefs.map(p=>[p.id,p]));

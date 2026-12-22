@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs/promises';
 const source=await fs.readFile(new URL('../src/push.js',import.meta.url),'utf8');
-const {evaluate,groupNotifications,filters,makeChatCron}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
+const {evaluate,groupNotifications,filters,makeChatCron,beverageSignals}=await import('data:text/javascript;base64,'+Buffer.from(source).toString('base64'));
 const now=Date.parse('2026-12-22T13:00:00Z'),members=['a','b','c','d'].map(id=>({id,active:true,role:'member'})).concat({id:'guest',active:true,role:'guest'});
 const data={now,members,events:[],attendance:[],availability:[],proposalVotes:[],jams:[],tasks:[],chat:[],topics:[],replies:[],previous:{at:now-600000,view:{}}};
 test('chat only to other active band members; no historical push on initial scan',()=>{const chat=[{id:'m',uid:'a',createdAt:new Date(now-1000).toISOString()}];const r=evaluate({...data,chat});assert.deepEqual(r.signals.map(x=>x.uid),['b','c','d']);assert.equal(evaluate({...data,chat,previous:null}).signals.length,0)});
@@ -15,3 +15,11 @@ test('Backstage Talk messages are grouped into a generic notification per recipi
 test('chat scheduler establishes a baseline without sending old messages',async()=>{let writes=[],queries=0;const run=makeChatCron({project:'test',access:async()=>'',dbGet:async()=>null,patch:async(...a)=>writes.push(a),readQuery:async()=>{queries++;return []}});await run({});assert.equal(queries,0);assert.equal(writes[0][0],'pushInternal/chat')});
 
 test('new unanimous rehearsal is confirmation not invitation',()=>{const event={id:'rehearsal_2026-12-23',type:'rehearsal',date:'2026-12-23',start:'14:00',createdBy:'d',createdAt:new Date(now-1000).toISOString()};const attendance=['a','b','c','d'].map(uid=>({uid,eventId:event.id,status:'yes',updatedAt:new Date(now-1000).toISOString()}));const signals=evaluate({...data,events:[event],attendance}).signals;assert.equal(signals.filter(s=>s.type==='confirmed').length,3);assert.equal(signals.filter(s=>s.type==='rehearsal').length,0)});
+
+const dutyMembers=[{id:'HJ6chfXkfAZLqfzeLo4sqWorYgb2',name:'Hannes',active:true,role:'admin'},{id:'AbyjNT8YSLOgGFU1E8ELFtHes6F2',name:'Stefan',active:true,role:'member'},{id:'j',name:'Jessy',active:true,role:'member'},{id:'m',name:'Morske',active:true,role:'member'}];
+const dutyEvent={id:'p',type:'rehearsal',date:'2026-12-23',start:'14:00'};const dutyAttendance=dutyMembers.map(m=>({eventId:'p',uid:m.id,status:'yes'}));
+test('beverage reminders target current responsible members only',()=>{const r=beverageSignals({now,members:dutyMembers,events:[dutyEvent],attendance:dutyAttendance,beer:{current:'hannes',emergency:false},wine:{current:'morske',emergency:false}});assert.deepEqual(r.map(x=>[x.type,x.uid]),[['beerDuty',dutyMembers[0].id],['wineDuty','m']]);assert(r.every(x=>x.notice.area==='beer'||x.notice.area==='wine'))});
+test('no beverage reminders for unconfirmed rehearsal; emergency still reaches responsible',()=>{const r=beverageSignals({now,members:dutyMembers,events:[dutyEvent],attendance:[],beer:{current:'hannes',emergency:true,requestedAt:new Date(now-1000).toISOString()},wine:{current:'morske',emergency:false}});assert.equal(r.length,1);assert.equal(r[0].type,'beerDuty')});
+test('completed supply suppresses next reminder within 24-hour window',()=>{const r=beverageSignals({now:now+2000,members:dutyMembers,events:[dutyEvent],attendance:dutyAttendance,beer:{current:'stefan',emergency:false,lastCompletedAt:new Date(now+1000).toISOString()},wine:null});assert.equal(r.length,0)});
+
+test('beverage emergency wording wins over grouped reminder',()=>{const signals=beverageSignals({now,members:dutyMembers,events:[dutyEvent],attendance:dutyAttendance,beer:{current:'hannes',emergency:true,requestedAt:new Date(now-1000).toISOString()},wine:null});const uid=dutyMembers[0].id;const b=groupNotifications(signals,{[uid]:{enabled:true,filters}},[{uid,active:true,token:'token'}],{},now);assert.equal(b.length,1);assert.match(b[0].notice.title,/BIERNOT/);assert.match(b[0].notice.body,/offen/)});
