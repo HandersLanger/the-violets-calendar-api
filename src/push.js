@@ -45,7 +45,7 @@ export function evaluate({now,members,events,attendance,availability,proposalVot
  const eventNotice=(title,e)=>content(title,(e.date||'')+' '+(e.start||'')+' · '+(e.type==='rehearsal'?'Probe':e.type==='gig'?'Auftritt':'Termin'),'calendar');
  const repliesFor=e=>attendance.filter(a=>a.eventId===e.id);
  for(const e of events){if(e.date<today||e.date>datePlus(today,365))continue;const statuses=Object.fromEntries(repliesFor(e).map(a=>[a.uid,a.status]));const confirmed=ids.length>0&&ids.every(uid=>statuses[uid]==='yes');const sig=JSON.stringify([e.title,e.type,e.date,e.start,e.end,e.endDate,e.location,e.allDay]);next.events[e.id]={sig,confirmed,date:e.date,type:e.type};
-  const old=prior.events?.[e.id],created=stamp(e.createdAt),updated=stamp(e.updatedAt);if(previous&&!old&&created>since){all(e.type==='rehearsal'?'rehearsal':'calendarNew',e.id,eventNotice(e.type==='rehearsal'?'Neue Probenanfrage':'Neuer Termin',e),e.createdBy)}
+  const old=prior.events?.[e.id],created=stamp(e.createdAt),updated=stamp(e.updatedAt);if(previous&&!old&&created>since){const type=e.type==='rehearsal'?(confirmed?'confirmed':'rehearsal'):'calendarNew';all(type,e.id,eventNotice(type==='confirmed'?'4 von 4 – Probe bestätigt!':type==='rehearsal'?'Neue Probenanfrage':'Neuer Termin',e),e.createdBy)}
   if(old&&old.sig!==sig&&updated>since)all('calendarChange',key(e.id,updated),eventNotice('Termin geändert',e),e.updatedBy);
   if(old&&!old.confirmed&&confirmed&&e.type==='rehearsal')all('confirmed',key(e.id,updated),eventNotice('4 von 4 – Probe bestätigt!',e),repliesFor(e).sort((a,b)=>stamp(b.updatedAt)-stamp(a.updatedAt))[0]?.uid);
   const till=eventTime(e)-now;if(till>0){for(const uid of ids){if(created&&now-created>=DAY&&now-created<7*DAY&&!['yes','no'].includes(statuses[uid]))out('pending',e.id,uid,eventNotice('Deine Rückmeldung fehlt noch',e));if(statuses[uid]==='yes'&&(e.type==='rehearsal'&&confirmed||e.type==='gig'))for(const hours of e.type==='rehearsal'?[24,2]:[24])if(till<=hours*HOUR&&till>(hours*HOUR-2*HOUR>0?hours*HOUR-2*HOUR:0))out('rehearsalReminder',key(e.id,hours,e.date,e.start),uid,eventNotice('Bald geht’s los!',e));}}
@@ -79,13 +79,18 @@ export function makeCron({project,access,dbGet,patch,readQuery}){
   const prefs=await query('pushPreferences','enabled','EQUAL',true,12);if(!prefs.length)return;
   // Bound each scan and never treat a truncated calendar as a deletion.
   const since=new Date(previous?.at||now).toISOString();
-  const [members,devices,events,availability,proposalVotes,jams,tasks,topics,replies,attendance]=await Promise.all([
+  const [members,devices,events,availability,proposalVotes,jams,tasks,topics,replies]=await Promise.all([
    query('users','active','EQUAL',true,12),query('pushDevices','active','EQUAL',true,12),
    query('calendar','date','GREATER_THAN_OR_EQUAL',today,60),query('availability','date','GREATER_THAN_OR_EQUAL',today,60),
-   query('proposalVotes',null,null,null,40),query('jamSessions','date','GREATER_THAN_OR_EQUAL',today,20),query('tasks',null,null,null,60),
-   query('blackboard','createdAt','GREATER_THAN',{timestampValue:since},20),query('boardComments','createdAt','GREATER_THAN',{timestampValue:since},20),query('attendance',null,null,null,100)
+   query('proposalVotes','date','GREATER_THAN_OR_EQUAL',today,60),query('jamSessions','date','GREATER_THAN_OR_EQUAL',today,20),query('tasks',null,null,null,60),
+   query('blackboard','createdAt','GREATER_THAN',{timestampValue:since},20),query('boardComments','createdAt','GREATER_THAN',{timestampValue:since},20)
   ]);
-  if(events.length>=60||availability.length>=60||proposalVotes.length>=40||tasks.length>=60||attendance.length>=100||topics.length>=20||replies.length>=20||jams.length>=20||devices.length>=12||members.length>=12||prefs.length>=12){console.error('Push scan exceeded safe query bounds; not advancing state');return}
+  if(events.length>=60||availability.length>=60||proposalVotes.length>=60||tasks.length>=60||topics.length>=20||replies.length>=20||jams.length>=20||devices.length>=12||members.length>=12||prefs.length>=12){console.error('Push scan exceeded safe query bounds; not advancing state');return}
+  // Attendance has no date field. Query the upcoming event IDs, not historic responses.
+  const chunks=[];for(let i=0;i<events.length;i+=20)chunks.push(events.slice(i,i+20).map(e=>({stringValue:e.id})));
+  const responsePages=await Promise.all(chunks.map(values=>query('attendance','eventId','IN',{arrayValue:{values}},100)));
+  if(responsePages.some(x=>x.length>=100)){console.error('Push attendance query exceeded safe bound');return}
+  const attendance=responsePages.flat();
   const {signals,view}=evaluate({now,members,events,attendance,availability,proposalVotes,jams,tasks,chat:[],topics,replies,previous});
   const seen=Object.fromEntries(Object.entries(previous?.seen||{}).filter(([,at])=>now-at<8*DAY));
   // Mark disabled/non-deliverable signals seen so enabling settings never floods old events.
