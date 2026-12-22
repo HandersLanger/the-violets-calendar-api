@@ -79,14 +79,14 @@ export function makeCron({project,access,dbGet,patch,readQuery}){
   const prefs=await query('pushPreferences','enabled','EQUAL',true,12);if(!prefs.length)return;
   // Bound each scan and never treat a truncated calendar as a deletion.
   const since=new Date(previous?.at||now).toISOString();
-  const [members,devices,events,availability,proposalVotes,jams,tasks,chat,topics,replies,attendance]=await Promise.all([
+  const [members,devices,events,availability,proposalVotes,jams,tasks,topics,replies,attendance]=await Promise.all([
    query('users','active','EQUAL',true,12),query('pushDevices','active','EQUAL',true,12),
    query('calendar','date','GREATER_THAN_OR_EQUAL',today,60),query('availability','date','GREATER_THAN_OR_EQUAL',today,60),
    query('proposalVotes',null,null,null,40),query('jamSessions','date','GREATER_THAN_OR_EQUAL',today,20),query('tasks',null,null,null,60),
-   query('chatMessages','createdAt','GREATER_THAN', {timestampValue:since},20),query('blackboard','createdAt','GREATER_THAN',{timestampValue:since},20),query('boardComments','createdAt','GREATER_THAN',{timestampValue:since},20),query('attendance',null,null,null,100)
+   query('blackboard','createdAt','GREATER_THAN',{timestampValue:since},20),query('boardComments','createdAt','GREATER_THAN',{timestampValue:since},20),query('attendance',null,null,null,100)
   ]);
-  if(events.length>=60||availability.length>=60||proposalVotes.length>=40||tasks.length>=60||attendance.length>=100||chat.length>=20||topics.length>=20||replies.length>=20||jams.length>=20||devices.length>=12||members.length>=12||prefs.length>=12){console.error('Push scan exceeded safe query bounds; not advancing state');return}
-  const {signals,view}=evaluate({now,members,events,attendance,availability,proposalVotes,jams,tasks,chat,topics,replies,previous});
+  if(events.length>=60||availability.length>=60||proposalVotes.length>=40||tasks.length>=60||attendance.length>=100||topics.length>=20||replies.length>=20||jams.length>=20||devices.length>=12||members.length>=12||prefs.length>=12){console.error('Push scan exceeded safe query bounds; not advancing state');return}
+  const {signals,view}=evaluate({now,members,events,attendance,availability,proposalVotes,jams,tasks,chat:[],topics,replies,previous});
   const seen=Object.fromEntries(Object.entries(previous?.seen||{}).filter(([,at])=>now-at<8*DAY));
   // Mark disabled/non-deliverable signals seen so enabling settings never floods old events.
   const prefsBy=Object.fromEntries(prefs.map(p=>[p.id,p]));
@@ -94,5 +94,31 @@ export function makeCron({project,access,dbGet,patch,readQuery}){
   const attempted=new Set();let sends=0;if(batches.reduce((n,b)=>n+b.devices.length,0)>20){console.error('Push batch cap reached');return}for(const b of batches){for(const d of b.devices){const ok=await sendFCM(project,token,d.token,b.notice);sends++;if(!ok)await patch('pushDevices/'+d.id,{uid:d.uid,token:'',active:false},token)}for(const s of b.signals)attempted.add(s.key)}
   for(const s of signals)seen[s.key]=now;
   const data=JSON.stringify({at:now,view,seen});if(data.length>600000)throw Error('Push state too large');await patch('pushInternal/state',{data},token);
+ }
+}
+
+// Independent five-minute chat scan. Empty intervals use only one query and one checkpoint.
+// A backlog is processed in bounded chunks; FCM tags replace the existing chat notification.
+export function makeChatCron({project,access,dbGet,patch,readQuery}){
+ return async function(env){
+  const token=await access(env),now=Date.now(),state=await dbGet('pushInternal/chat',token);
+  if(!state?.at){await patch('pushInternal/chat',{at:String(now)},token);return}
+  const since=Math.max(Number(state.at)||now,now-30*60000);
+  const recent=await readQuery('chatMessages','createdAt','GREATER_THAN',{timestampValue:new Date(since).toISOString()},40,token);
+  const chat=recent.filter(m=>stamp(m.createdAt)<=now);
+  const checkpoint=recent.length>=40&&chat.length?Math.max(...chat.map(m=>stamp(m.createdAt))):now;
+  if(!chat.length){await patch('pushInternal/chat',{at:String(checkpoint)},token);return}
+  const [members,prefs,devices]=await Promise.all([
+    readQuery('users','active','EQUAL',true,12,token),
+    readQuery('pushPreferences','enabled','EQUAL',true,12,token),
+    readQuery('pushDevices','active','EQUAL',true,12,token)
+  ]);
+  if(members.length>=12||prefs.length>=12||devices.length>=12)throw Error('Chat push device/member cap');
+  const {signals}=evaluate({now,members,events:[],attendance:[],availability:[],proposalVotes:[],jams:[],tasks:[],chat,topics:[],replies:[],previous:{at:since,view:{}}});
+  const batches=groupNotifications(signals,Object.fromEntries(prefs.map(p=>[p.id,p])),devices,{},now);
+  for(const b of batches)for(const d of b.devices){
+    if(!await sendFCM(project,token,d.token,b.notice))await patch('pushDevices/'+d.id,{uid:d.uid,token:'',active:false},token)
+  }
+  await patch('pushInternal/chat',{at:String(checkpoint)},token);
  }
 }
