@@ -5,4 +5,4 @@ workers_dev = true
 
 
 [triggers]
-crons = ["*/30 * * * *"]
+crons = ["*/5 * * * *", "*/30 * * * *"]
