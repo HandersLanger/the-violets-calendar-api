@@ -1,4 +1,4 @@
-import {pushApi,makeCron} from './push.js';
+import {pushApi,makeCron,makeChatCron} from './push.js';
 import {defaults,selectEvents,calendarICS} from './calendar-feed.js';
 const project='the-violets-backstage';
 const enc=new TextEncoder();
@@ -30,7 +30,7 @@ async function dbList(name,token){let page='',out=[];do{const r=await fetch(dbBa
 async function patch(path,data,token){const r=await fetch(dbBase+path,{method:'PATCH',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({fields:Object.fromEntries(Object.entries(data).map(([k,v])=>[k,encode(v)]))})});if(!r.ok)throw Error('Firestore write '+r.status)}
 async function authenticate(request){const auth=request.headers.get('Authorization')||'';if(!auth.startsWith('Bearer '))return null;const res=await fetch('https://identitytoolkit.googleapis.com/v1/accounts:lookup?key=AIzaSyCyHqmIhZc6sGNsj1dxPxyCd-SCQ5Dlb_0',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({idToken:auth.slice(7)})});return res.ok?(await res.json()).users?.[0]?.localId||null:null}
 async function readQuery(name,field,op,value,limit,token){const q={from:[{collectionId:name}],limit};if(field)q.where={fieldFilter:{field:{fieldPath:field},op,value:typeof value==='object'?value:encode(value)}};const r=await fetch(dbBase.slice(0,-1)+':runQuery',{method:'POST',headers:{Authorization:'Bearer '+token,'Content-Type':'application/json'},body:JSON.stringify({structuredQuery:q})});if(!r.ok)throw Error('Push query '+name+' '+r.status);return (await r.json()).filter(x=>x.document).map(x=>unpack(x.document))}
-const handlePush=pushApi({project,access,dbGet,patch,json,authenticate}),runPush=makeCron({project,access,dbGet,patch,readQuery});
+const handlePush=pushApi({project,access,dbGet,patch,json,authenticate}),runPush=makeCron({project,access,dbGet,patch,readQuery}),runChat=makeChatCron({project,access,dbGet,patch,readQuery});
 async function linkToken(env,uid,seed){const sa=JSON.parse(env.FIREBASE_SERVICE_ACCOUNT);const key=await crypto.subtle.importKey('raw',enc.encode(sa.private_key),{name:'HMAC',hash:'SHA-256'},false,['sign']);return b64(await crypto.subtle.sign('HMAC',key,enc.encode(uid+':'+seed)))}
 async function calendarRoute(request,env,url){
  let stage='route';
@@ -55,7 +55,7 @@ async function calendarRoute(request,env,url){
  }catch{console.error('Calendar subscription failure',stage);return json({error:'Calendar service unavailable',stage},503)}
 }
 
-export default {async scheduled(event,env,ctx){ctx.waitUntil(runPush(env))},async fetch(request,env){
+export default {async scheduled(event,env,ctx){ctx.waitUntil(event.cron==='*/5 * * * *'?runChat(env):runPush(env))},async fetch(request,env){
  if(request.method==='OPTIONS')return new Response(null,{status:204,headers});
  const url=new URL(request.url);
  if(url.pathname==='/push'&&['GET','POST'].includes(request.method))return handlePush(request,env);
