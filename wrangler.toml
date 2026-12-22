@@ -2,3 +2,9 @@ name = "the-violets-calendar-api"
 main = "src/index.js"
 compatibility_date = "2026-12-05"
 workers_dev = true
+
+
+[triggers]
+crons = ["*/5 * * * *", "*/30 * * * *"]
+
+[previews]
