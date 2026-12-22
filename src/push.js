@@ -63,14 +63,14 @@ export function evaluate({now,members,events,attendance,availability,proposalVot
   if(old&&!old.done&&t.done)all('taskDone',key(t.id,stamp(t.updatedAt)),content('Mission abgeschlossen','Eine Aufgabe wurde erledigt.','mission'),t.updatedBy);
   if(!t.done&&due){for(const uid of targets){if(due===datePlus(today,1))out('taskDue',key(t.id,due,'soon'),uid,content('Mission läuft bald ab','Morgen endet eine Frist.','mission'));if(due===datePlus(today,-1))out('taskDue',key(t.id,due,'late'),uid,content('Mission überfällig','Eine Frist ist abgelaufen.','mission'))}}
  }
- for(const m of chat)if(stamp(m.createdAt)>since)all('chat',m.id,content('Backstage Talk','Du hast eine neue Chatnachricht.','talk'),m.uid);
+ for(const m of chat)if(stamp(m.createdAt)>since)all('chat',m.id,content('Backstage Talk','Da hat jemand was zu sagen.','talk'),m.uid);
  for(const n of topics)if(stamp(n.createdAt)>since)all('topic',n.id,content('Neues Gesprächsthema','Eine neue Notiz wartet auf dich.','board'),n.createdBy);
  for(const n of replies)if(stamp(n.createdAt)>since)all('reply',n.id,content('Neue Antwort','Es gibt einen neuen Kommentar im Blackboard.','board'),n.uid);
  return {signals,view:next};
 }
 export function groupNotifications(signals,prefs,devices,seen,now){
  const pending=new Map();for(const s of signals){if(seen[s.key])continue;if(!prefs[s.uid]?.enabled||cleanFilters(prefs[s.uid].filters)[s.type]!==true)continue;const k=key(s.uid,s.type);if(!pending.has(k))pending.set(k,[]);pending.get(k).push(s)}
- const batches=[];for(const [k,list] of pending){const s=list[0],targets=devices.filter(d=>d.uid===s.uid&&d.active&&d.token);if(!targets.length)continue;batches.push({k,signals:list,devices:targets,notice:{...s.notice,body:list.length>1?list.length+' neue Hinweise in Backstage.':s.notice.body,tag:'violets-'+s.type}})}return batches;
+ const batches=[];for(const [k,list] of pending){const s=list[0],targets=devices.filter(d=>d.uid===s.uid&&d.active&&d.token);if(!targets.length)continue;batches.push({k,signals:list,devices:targets,notice:{...s.notice,body:s.type==='chat'?'Da hat jemand was zu sagen.':list.length>1?list.length+' neue Hinweise in Backstage.':s.notice.body,tag:'violets-'+s.type}})}return batches;
 }
 export function makeCron({project,access,dbGet,patch,readQuery}){
  return async function(env){
